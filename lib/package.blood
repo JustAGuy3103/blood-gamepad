@@ -1,0 +1,8 @@
+/// Read game controllers on Linux.
+Package {
+    name: "gamepad"
+    version: "0.1.0"
+    caps: [.Fs, .Clock]
+    deps: []
+    ffi: Ffi { symbols: ["open", "close", "read", "write", "poll", "ioctl"] }
+}

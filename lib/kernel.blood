@@ -1,0 +1,124 @@
+/// Everything that depends on how Linux describes input devices (`linux/input.h`).
+namespace gamepad
+
+/// The system calls this library makes. A program allows them with
+/// `provide { gamepad.Kernel } { ... }`.
+pub shareable extern service Kernel {
+    /// `path` ends with a zero byte.
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn poll(mut fds: PollList, count: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn ioctl(fd: i32, request: u64, ...mut value: Block) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// Room for every answer this library asks for. The largest is the 128-byte name.
+@repr(C)
+pub struct Block {
+    bytes: [u8; 128]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PollEntry {
+    fd: i32
+    events: i16
+    revents: i16
+}
+
+@repr(C)
+pub struct PollList {
+    entries: [PollEntry; 16]
+}
+
+priv const O_RDONLY: i32 = 0
+priv const O_RDWR: i32 = 2
+priv const O_NONBLOCK: i32 = 0x800
+priv const O_CLOEXEC: i32 = 0x80000
+priv const POLLIN: i16 = 1
+
+priv const EINTR: i32 = 4
+priv const EAGAIN: i32 = 11
+priv const EACCES: i32 = 13
+
+/// `struct input_event`: 16 bytes of time, then type, code and value.
+priv const EVENT_SIZE: u64 = 24
+priv const EV_SYN: u16 = 0
+priv const EV_KEY: u16 = 1
+priv const EV_ABS: u16 = 3
+priv const EV_FF: u16 = 0x15
+priv const SYN_REPORT: u16 = 0
+priv const SYN_DROPPED: u16 = 3
+
+priv const BTN_SOUTH: u16 = 0x130
+priv const ABS_X: u16 = 0
+priv const ABS_Y: u16 = 1
+priv const ABS_Z: u16 = 2
+priv const ABS_RX: u16 = 3
+priv const ABS_RY: u16 = 4
+priv const ABS_RZ: u16 = 5
+priv const ABS_GAS: u16 = 9
+priv const ABS_BRAKE: u16 = 10
+priv const ABS_HAT0X: u16 = 0x10
+priv const ABS_HAT0Y: u16 = 0x11
+priv const ABS_HAT2X: u16 = 0x14
+priv const ABS_HAT2Y: u16 = 0x15
+priv const FF_RUMBLE: u16 = 0x50
+
+/// Asks the device a question. The answer is the first `size` bytes of the block.
+priv fn ask(fd: i32, number: u64, size: u64) -> Block needs { Kernel } fails { std.os.Errno } requires size <= 128 {
+    let block = Block { bytes: [0; 128] }
+    let _ = Kernel.ioctl(fd, request_code(2, number, size), mut block)?
+    block
+}
+
+/// C's `_IOC(direction, 'E', number, size)`. Direction 1 sends, 2 receives.
+priv fn request_code(direction: u64, number: u64, size: u64) -> u64 requires size <= 128 && number < 256 && direction < 4 {
+    direction << 30 | size << 16 | 0x45 << 8 | number
+}
+
+priv fn device_id(fd: i32) -> (u16, u16) needs { Kernel } fails { std.os.Errno } {
+    let id = ask(fd, 0x02, 8)?
+    (std.bytes.load_u16_le(id.bytes, 2), std.bytes.load_u16_le(id.bytes, 4))
+}
+
+priv fn device_name(fd: i32) -> str needs { Kernel } fails { std.os.Errno } {
+    let name = ask(fd, 0x06, 128)?
+    let end = std.bytes.find_byte(name.bytes, 0, 128, 0)
+    std.text.from_utf8_lossy(name.bytes[0..end])
+}
+
+priv fn key_list(fd: i32) -> Block needs { Kernel } fails { std.os.Errno } { ask(fd, 0x20 + EV_KEY.to_u64(), 96)? }
+priv fn axis_list(fd: i32) -> Block needs { Kernel } fails { std.os.Errno } { ask(fd, 0x20 + EV_ABS.to_u64(), 8)? }
+priv fn effect_list(fd: i32) -> Block needs { Kernel } fails { std.os.Errno } { ask(fd, 0x20 + EV_FF.to_u64(), 16)? }
+priv fn keys_down(fd: i32) -> Block needs { Kernel } fails { std.os.Errno } { ask(fd, 0x18, 96)? }
+
+/// The current value, the smallest and the largest.
+priv fn axis_state(fd: i32, code: u16) -> (i32, i32, i32) needs { Kernel } fails { std.os.Errno } {
+    let info = ask(fd, 0x40 + code.to_u64(), 24)?
+    (signed_at(info, 0), signed_at(info, 4), signed_at(info, 8))
+}
+
+priv fn signed_at(b: Block, at: u64) -> i32 requires at <= 124 { std.bytes.load_i32_le(b.bytes, at) }
+
+/// Uploads a vibration (`struct ff_effect`, 48 bytes) and returns its number. `id` is -1 for a new one.
+priv fn upload_rumble(fd: i32, id: i32, strong: u16, weak: u16, milliseconds: u16) -> i32 needs { Kernel } fails { std.os.Errno } {
+    let block = Block { bytes: [0; 128] }
+    std.bytes.store_u16_le_slice(mut block.bytes, 0, FF_RUMBLE)
+    std.bytes.store_u16_le_slice(mut block.bytes, 2, (id & 0xFFFF).to_u16())
+    std.bytes.store_u16_le_slice(mut block.bytes, 10, milliseconds)
+    std.bytes.store_u16_le_slice(mut block.bytes, 16, strong)
+    std.bytes.store_u16_le_slice(mut block.bytes, 18, weak)
+    let _ = Kernel.ioctl(fd, request_code(1, 0x80, 48), mut block)?
+    std.bytes.load_u16_le(block.bytes, 2).to_i32()
+}
+
+/// Starts an uploaded vibration.
+priv fn play(fd: i32, id: i32) needs { Kernel } fails { std.os.Errno } {
+    let event = [0u8 for _ in 0..24]
+    std.bytes.store_u16_le_slice(mut event, 16, EV_FF)
+    std.bytes.store_u16_le_slice(mut event, 18, (id & 0xFFFF).to_u16())
+    event[20] = 1
+    let _ = Kernel.write(fd, event)?
+}

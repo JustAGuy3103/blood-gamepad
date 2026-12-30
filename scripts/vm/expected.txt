@@ -1,0 +1,48 @@
+--- nothing plugged in
+gamepad: no controller found
+exit 1
+--- already plugged in
+A  Fake xbox  (can vibrate)
+exit 0
+A: connected Fake xbox
+A: pressed South
+A: left 100 0, right 0 0, triggers 0 0
+A: released South
+A: left 0 0, right 0 0, triggers 0 0
+A: left 0 -100, right 0 0, triggers 0 0
+A: pressed LeftTrigger
+A: left 0 -100, right 0 0, triggers 100 0
+A: pressed Left
+marker: sony
+B: connected Fake sony
+B: left 0 0, right 0 0, triggers 0 0
+B: pressed North
+B: left 100 0, right 0 0, triggers 0 0
+B: left 0 0, right 0 0, triggers 0 0
+marker: lost events
+A: pressed East
+marker: unplug
+A: released East
+A: released LeftTrigger
+A: released Left
+A: disconnected Fake xbox
+B: released North
+B: disconnected Fake sony
+A: connected Fake xbox
+A: left 0 0, right 0 0, triggers 0 0
+--- a user who may read only one device
+gamepad: no controller found
+N input devices are not readable for this user, which is normal for keyboards and mice
+exit 1
+A  Fake xbox
+exit 0
+--- vibration
+exit 0
+gamepad: there is no controller 99
+exit 2
+gamepad: Fake sony cannot vibrate, or this user must not write to it
+exit 2
+upload type=50 strong=32768 weak=65535 ms=250
+play value=1
+play value=0
+erased

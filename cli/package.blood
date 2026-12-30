@@ -1,0 +1,8 @@
+/// The `gamepad` command-line program.
+Package {
+    name: "gamepad_cli"
+    version: "0.1.0"
+    entry: "gamepad_cli.main"
+    caps: [.Env, .Fs, .Clock, .Stdio]
+    deps: [Dep { name: "gamepad", source: .Path { path: "../lib" }, caps: [.Fs, .Clock], allow_ffi: true }]
+}

@@ -1,0 +1,173 @@
+/// The state of one controller, and what can happen to it.
+namespace gamepad
+
+/// Named by position, because `A` is at the bottom on some controllers and on the right on others.
+@derive(Copy, Eq, Show)
+pub enum Button {
+    /// `A` on Xbox, cross on PlayStation, `B` on Nintendo.
+    South,
+    /// `B` on Xbox, circle on PlayStation, `A` on Nintendo.
+    East,
+    /// `X` on Xbox, square on PlayStation, `Y` on Nintendo.
+    West,
+    /// `Y` on Xbox, triangle on PlayStation, `X` on Nintendo.
+    North,
+    LeftShoulder,
+    RightShoulder,
+    /// The trigger, pressed at least halfway. `Pad.left_trigger` says how far.
+    LeftTrigger,
+    RightTrigger,
+    /// `Back`, `View`, `Share` or `-`.
+    Select,
+    /// `Start`, `Menu`, `Options` or `+`.
+    Start,
+    /// The button with the logo.
+    Guide,
+    /// Pressing the left stick down.
+    LeftStick,
+    RightStick,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// `x` goes from -1 (left) to 1 (right), `y` from -1 (up) to 1 (down). The length is never more
+/// than 1.
+@derive(Copy, Eq, Show)
+pub struct Stick {
+    pub x: f32
+    pub y: f32
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Connected { pad: u32, name: str },
+    /// All its buttons were released first.
+    Disconnected { pad: u32, name: str },
+    Pressed { pad: u32, button: Button },
+    Released { pad: u32, button: Button },
+}
+
+pub struct Pad {
+    /// Stays the same while the controller is connected.
+    pub id: u32
+    pub name: str
+    pub vendor: u16
+    pub product: u16
+    pub left: Stick
+    pub right: Stick
+    /// From 0 (released) to 1 (pressed completely).
+    pub left_trigger: f32
+    pub right_trigger: f32
+    pub can_rumble: bool
+    down: Vec<Button>
+    layout: Layout
+    raw_left: Stick
+    raw_right: Stick
+    /// Events were lost. Everything up to the next report is useless.
+    dropping: bool
+    fd: i32
+    /// The number of the uploaded vibration, or -1.
+    effect: i32
+}
+
+priv const CENTER: Stick = Stick { x: 0.0, y: 0.0 }
+
+fn Pad.new(id: u32, move name: str, vendor: u16, product: u16, move layout: Layout) -> Pad {
+    Pad {
+        id, name, vendor, product,
+        left: CENTER, right: CENTER, left_trigger: 0.0, right_trigger: 0.0,
+        can_rumble: false, down: [], layout, raw_left: CENTER, raw_right: CENTER,
+        dropping: false, fd: -1, effect: -1,
+    }
+}
+
+pub fn Pad.is_down(p: Pad, button: Button) -> bool { p.down.contains(button) }
+
+/// Reads what the kernel sent. Returns whether events were lost, so that the state has to be asked
+/// for again.
+fn Pad.feed(mut p: Pad, bytes: [u8], mut events: Vec<Event>) -> bool {
+    let lost = false
+    let at: u64 = 0
+    while at + EVENT_SIZE <= bytes.len() {
+        let kind = std.bytes.load_u16_le(bytes, at + 16)
+        let code = std.bytes.load_u16_le(bytes, at + 18)
+        let value = std.bytes.load_i32_le(bytes, at + 20)
+        at += EVENT_SIZE
+        if kind == EV_SYN && code == SYN_DROPPED { p.dropping = true }
+        if p.dropping {
+            if kind == EV_SYN && code == SYN_REPORT { p.dropping = false; lost = true }
+            continue
+        }
+        if kind == EV_KEY { p.key(code, value != 0, mut events) }
+        if kind == EV_ABS { p.axis(code, value, mut events) }
+    }
+    lost
+}
+
+fn Pad.key(mut p: Pad, code: u16, down: bool, mut events: Vec<Event>) {
+    let .Some(button) = p.layout.button(code) else { return }
+    p.set(button, down, mut events)
+    // Controllers without analog triggers.
+    if button is .LeftTrigger { if !p.layout.has(.LeftTrigger) { p.left_trigger = if down { 1.0 } else { 0.0 } } }
+    if button is .RightTrigger { if !p.layout.has(.RightTrigger) { p.right_trigger = if down { 1.0 } else { 0.0 } } }
+}
+
+fn Pad.axis(mut p: Pad, code: u16, value: i32, mut events: Vec<Event>) {
+    let .Some(axis) = p.layout.axis(code) else { return }
+    let part = axis.fraction(value)
+    let centered = part * 2.0 - 1.0
+    match axis.role {
+        .LeftX => p.raw_left.x = centered,
+        .LeftY => p.raw_left.y = centered,
+        .RightX => p.raw_right.x = centered,
+        .RightY => p.raw_right.y = centered,
+        .LeftTrigger => {
+            p.left_trigger = part
+            if !p.layout.has_button(.LeftTrigger) { p.set(.LeftTrigger, part >= 0.5, mut events) }
+        },
+        .RightTrigger => {
+            p.right_trigger = part
+            if !p.layout.has_button(.RightTrigger) { p.set(.RightTrigger, part >= 0.5, mut events) }
+        },
+        .CrossX => {
+            p.set(.Left, centered < -0.5, mut events)
+            p.set(.Right, centered > 0.5, mut events)
+        },
+        .CrossY => {
+            p.set(.Up, centered < -0.5, mut events)
+            p.set(.Down, centered > 0.5, mut events)
+        },
+    }
+}
+
+fn Pad.set(mut p: Pad, button: Button, down: bool, mut events: Vec<Event>) {
+    if p.down.contains(button) == down { return }
+    if down {
+        p.down.push(button)
+        events.push(.Pressed { pad: p.id, button })
+    } else {
+        p.down = [b for b in p.down if b != button]
+        events.push(.Released { pad: p.id, button })
+    }
+}
+
+fn Pad.release_all(mut p: Pad, mut events: Vec<Event>) {
+    for button in std.mem.take(mut p.down) { events.push(.Released { pad: p.id, button }) }
+}
+
+fn Pad.settle(mut p: Pad, dead_zone: f32) {
+    p.left = settled(p.raw_left, dead_zone)
+    p.right = settled(p.raw_right, dead_zone)
+}
+
+/// A stick never rests exactly in the middle. Positions within `dead_zone` count as the middle, and
+/// the rest is stretched so that there is no jump at its edge.
+priv fn settled(s: Stick, dead_zone: f32) -> Stick {
+    let zone = std.f32.clamp(dead_zone, 0.0, 0.9)
+    let length = std.f32.hypot(s.x, s.y)
+    if length <= zone || length == 0.0 { return CENTER }
+    let factor = std.f32.min((length - zone) / (1.0 - zone), 1.0) / length
+    Stick { x: s.x * factor, y: s.y * factor }
+}

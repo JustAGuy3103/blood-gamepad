@@ -1,0 +1,103 @@
+/// `gamepad list`, `gamepad watch` and `gamepad rumble`.
+namespace gamepad_cli
+
+/// Show and test game controllers.
+@derive(Copy, cli.Command)
+@cli.Command(name: "gamepad", version: "0.1.0", after_help: "Exit codes: 0 done, 1 no controller found, 2 failed.")
+pub enum Args {
+    @cli.Command(help: "Show the connected controllers")
+    List,
+    @cli.Command(help: "Show everything that happens, until Ctrl+C")
+    Watch {
+        @cli.Command(help: "Stop after this many seconds")
+        seconds: u32 = 0,
+    },
+    @cli.Command(help: "Let a controller vibrate")
+    Rumble {
+        @cli.Command(positional: true, help: "The number of the controller, as shown by list")
+        pad: u32,
+        @cli.Command(help: "How long, in milliseconds")
+        ms: u32 = 500,
+        @cli.Command(help: "The heavy motor, in percent")
+        strong: u8 = 100,
+        @cli.Command(help: "The light motor, in percent")
+        weak: u8 = 100,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { gamepad.Kernel } {
+        let args = try cli.parse<Args>(std.os.args())
+        match args {
+            .Ok(a) => run(a),
+            .Err(u) => cli.report(u),
+        }
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { gamepad.Kernel, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let pads = gamepad.open()?
+        defer (move pads).close()
+        match args {
+            .List => {
+                for p in pads.pads { say("${p.id}  ${p.name}${if p.can_rumble { "  (can vibrate)" } else { "" }}")? }
+                if pads.pads.is_empty() { return none_found(pads.unreadable) }
+            },
+            .Watch { seconds } => watch(mut pads, seconds)?,
+            .Rumble { pad, ms, strong, weak } => {
+                let length = std.time.millis(ms.to_i64())
+                pads.rumble(pad, strong.to_f32() / 100.0, weak.to_f32() / 100.0, length)?
+                // It stops when the program ends.
+                std.sys.Clock.sleep(length)
+            },
+        }
+        0
+    } catch {
+        gamepad.Error { message } => failed(message),
+        std.sys.IoError { path, kind } => failed("$path: ${std.sys.IoKind.message(kind)}"),
+    }
+}
+
+priv fn watch(mut pads: gamepad.Gamepads, seconds: u32) needs { gamepad.Kernel, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let shown: Vec<(u32, str)> = []
+    while seconds == 0 || timer.elapsed_ms() < seconds.to_u64() * 1000 {
+        for e in pads.update() { say(describe(e))? }
+        let now = [(p.id, sticks(p)) for p in pads.pads]
+        for s in now { if !shown.contains(s) { say("${s.0}: ${s.1}")? } }
+        shown = now
+        let _ = pads.wait(std.time.millis(200))
+    }
+}
+
+priv fn describe(e: gamepad.Event) -> str {
+    match e {
+        .Connected { pad, name } => "$pad: connected $name",
+        .Disconnected { pad, name } => "$pad: disconnected $name",
+        .Pressed { pad, button } => "$pad: pressed ${name_of(button)}",
+        .Released { pad, button } => "$pad: released ${name_of(button)}",
+    }
+}
+
+priv fn name_of(b: gamepad.Button) -> str { std.text.replace("$b", "Button.", "") }
+
+/// In percent.
+priv fn sticks(p: gamepad.Pad) -> str {
+    "left ${percent(p.left.x)} ${percent(p.left.y)}, right ${percent(p.right.x)} ${percent(p.right.y)}, triggers ${percent(p.left_trigger)} ${percent(p.right_trigger)}"
+}
+
+priv fn percent(x: f32) -> i32 { std.f32.to_i32(std.f32.round(x * 100.0)) }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn none_found(unreadable: u64) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gamepad: no controller found")
+    if unreadable > 0 { std.sys.Stdio.eprintln("$unreadable input devices are not readable for this user, which is normal for keyboards and mice") }
+    1
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gamepad: $message")
+    2
+}

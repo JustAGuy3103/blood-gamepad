@@ -1,0 +1,195 @@
+/// All connected controllers.
+namespace gamepad
+
+priv const FOLDER: str = "/dev/input"
+/// How often to look for new controllers.
+priv const SCAN_NS: u64 = 1_000_000_000
+/// The longest vibration the kernel allows.
+priv const MAX_RUMBLE_MS: i64 = 32767
+
+/// Close it with `close` when you are done.
+pub linear struct Gamepads {
+    /// The connected controllers, in the order they were found.
+    pub pads: Vec<Pad>
+    /// How far a stick may be from the middle and still count as being there, from 0 to 0.9.
+    pub dead_zone: f32
+    /// Input devices that this user must not read. If a controller is missing, it is one of them.
+    pub unreadable: u64
+    /// Devices that are no controllers.
+    others: Vec<str>
+    waiting: Vec<Event>
+    scanned: u64
+}
+
+/// `message` is meant for people.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+/// Finds the connected controllers. It is no error if there are none, they may come later.
+pub fn open() -> Gamepads needs { Kernel, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let g = Gamepads { pads: [], dead_zone: 0.15, unreadable: 0, others: [], waiting: [], scanned: std.sys.Clock.now() }
+    let names = event_names() catch {
+        std.sys.IoError { kind, .. } => {
+            (move g).close()
+            fail Error { message: "$FOLDER: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    g.scan(names)
+    for i in 0..g.pads.len() { g.pads[i].settle(g.dead_zone) }
+    g
+}
+
+pub fn Gamepads.close(move g: Gamepads) needs { Kernel } {
+    let Gamepads { pads, .. } = move g
+    for p in pads { close_device(p.fd) }
+}
+
+/// Brings all controllers up to date and returns what happened since the last call. Never waits.
+/// Call it once per frame.
+pub fn Gamepads.update(mut g: Gamepads) -> Vec<Event> needs { Kernel, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - g.scanned >= SCAN_NS {
+        g.scanned = now
+        g.scan(event_names() ?? [])
+    }
+    let events = std.mem.take(mut g.waiting)
+    let i: u64 = 0
+    while i < g.pads.len() {
+        if read_all(mut g.pads[i], mut events) {
+            g.pads[i].settle(g.dead_zone)
+            i += 1
+        } else {
+            let .Some(gone) = g.pads.try_remove(i) else { return events }
+            gone.release_all(mut events)
+            close_device(gone.fd)
+            events.push(.Disconnected { pad: gone.id, name: gone.name.clone() })
+        }
+    }
+    events
+}
+
+/// Waits until something happens, at most for `limit`, and returns whether something did. For
+/// programs that have nothing else to do. Only the first 16 controllers can end the wait early.
+/// New controllers are only noticed by `update`, so do not wait for much longer than a second.
+pub fn Gamepads.wait(g: Gamepads, limit: std.time.Duration) -> bool needs { Kernel } {
+    let list = PollList { entries: [PollEntry { fd: -1, events: 0, revents: 0 }; 16] }
+    let count = std.num.min(g.pads.len(), 16)
+    for i in 0..count { list.entries[i] = PollEntry { fd: g.pads[i].fd, events: POLLIN, revents: 0 } }
+    let ms = std.num.clamp(limit.ns / 1_000_000, 0, 60_000).to_i32()
+    (Kernel.poll(mut list, std.ffi.CNfds.from_u64(count), ms) ?? 0) > 0
+}
+
+/// Lets a controller vibrate. `strong` is the heavy motor and `weak` the light one, from 0 to 1.
+/// A new call replaces the one before, so 0 and 0 stops it. The longest time is 32 seconds.
+pub fn Gamepads.rumble(mut g: Gamepads, pad: u32, strong: f32, weak: f32, duration: std.time.Duration) needs { Kernel } fails { Error } {
+    for i in 0..g.pads.len() {
+        if g.pads[i].id != pad { continue }
+        if !g.pads[i].can_rumble { fail Error { message: "${g.pads[i].name} cannot vibrate, or this user must not write to it" } }
+        let ms = std.num.clamp(duration.ns / 1_000_000, 0, MAX_RUMBLE_MS).to_u16()
+        try {
+            g.pads[i].effect = upload_rumble(g.pads[i].fd, g.pads[i].effect, strength(strong), strength(weak), ms)?
+            play(g.pads[i].fd, g.pads[i].effect)?
+        } catch {
+            std.os.Errno { code } => fail Error { message: "${g.pads[i].name}: ${std.os.Errno { code }.message()}" },
+        }
+        return
+    }
+    fail Error { message: "there is no controller $pad" }
+}
+
+priv fn strength(x: f32) -> u16 { std.f32.to_u16(std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 65535.0)) }
+
+/// The names of all input devices, for example `event3`.
+priv fn event_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [e.name.clone() for e in std.sys.Fs.list(FOLDER)? if event_number(e.name) is .Some(_)]
+}
+
+priv fn event_number(name: str) -> Option<u32> {
+    if !std.text.starts_with(name, "event") { return .None }
+    let number: Option<u32> = try std.num.parse_u32(name[5..])
+    number
+}
+
+/// Opens the controllers among `names` that are not open yet.
+fn Gamepads.scan(mut g: Gamepads, names: Vec<str>) needs { Kernel } {
+    // A number may be used again for another device.
+    g.others = [o.clone() for o in g.others if names.contains(o)]
+    g.unreadable = 0
+    for name in names {
+        let id = event_number(name) ?? 0
+        if g.others.contains(name) || g.has(id) { continue }
+        match try open_device("$FOLDER/$name", id) {
+            .Ok(.Some(pad)) => {
+                g.waiting.push(.Connected { pad: id, name: pad.name.clone() })
+                for button in pad.down { g.waiting.push(.Pressed { pad: id, button }) }
+                g.pads.push(move pad)
+            },
+            .Ok(.None) => g.others.push(name.clone()),
+            // Right after plugging in, the permissions are not set yet. So it is tried again.
+            .Err(e) => if e.code == EACCES { g.unreadable += 1 },
+        }
+    }
+}
+
+fn Gamepads.has(g: Gamepads, id: u32) -> bool {
+    for p in g.pads { if p.id == id { return true } }
+    false
+}
+
+/// Nothing if it is no controller.
+priv fn open_device(path: str, id: u32) -> Option<Pad> needs { Kernel } fails { std.os.Errno } {
+    let writable = true
+    let c_path = std.bytes.of_str("$path\0")
+    let fd = Kernel.open(c_path, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0) catch {
+        std.os.Errno { .. } => {
+            writable = false
+            Kernel.open(c_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0)?
+        },
+    }
+    errdefer close_device(fd)
+    let ids = device_id(fd)?
+    let .Some(layout) = layout_for(ids.0, key_list(fd)?.bytes, axis_list(fd)?.bytes) else {
+        close_device(fd)
+        return .None
+    }
+    for i in 0..layout.axes.len() {
+        let state = axis_state(fd, layout.axes[i].code)?
+        layout.axes[i].min = state.1
+        layout.axes[i].max = state.2
+    }
+    let pad = Pad.new(id, device_name(fd)?, ids.0, ids.1, move layout)
+    pad.fd = fd
+    pad.can_rumble = writable && has_bit(effect_list(fd)?.bytes, FF_RUMBLE)
+    let ignored: Vec<Event> = []
+    refresh(mut pad, mut ignored)?
+    .Some(pad)
+}
+
+priv fn close_device(fd: i32) needs { Kernel } { let _ = Kernel.close(fd) }
+
+/// Asks for the state of every button and axis.
+priv fn refresh(mut p: Pad, mut events: Vec<Event>) needs { Kernel } fails { std.os.Errno } {
+    let keys = keys_down(p.fd)?
+    for k in p.layout.keys.clone() { p.key(k.0, has_bit(keys.bytes, k.0), mut events) }
+    for a in p.layout.axes.clone() { p.axis(a.code, axis_state(p.fd, a.code)?.0, mut events) }
+}
+
+/// Reads everything the kernel has for this controller. Returns false when it is gone.
+priv fn read_all(mut p: Pad, mut events: Vec<Event>) -> bool needs { Kernel } {
+    let buffer = [0u8 for _ in 0..64 * 24]
+    while true {
+        let count = Kernel.read(p.fd, mut buffer) catch {
+            std.os.Errno { code } => {
+                if code == EINTR { continue }
+                return code == EAGAIN
+            },
+        }
+        if count <= 0 { return false }
+        if p.feed(buffer.view_of()[0..count.to_u64()], mut events) {
+            if (try refresh(mut p, mut events)) is .Err(_) { return false }
+        }
+    }
+    true
+}

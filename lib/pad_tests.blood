@@ -1,0 +1,160 @@
+/// Fake events for fake controllers. `scripts/test-vm.sh` tests the same with a real kernel.
+namespace gamepad
+
+priv fn bits(numbers: [u16], size: u64) -> Vec<u8> {
+    let out = [0u8 for _ in 0..size]
+    for n in numbers { out[(n / 8).to_u64()] |= 1u8 << (n % 8).to_u8() }
+    out
+}
+
+priv const STANDARD_KEYS: [u16; 11] = [0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13A, 0x13B, 0x13C, 0x13D, 0x13E]
+
+/// A controller whose sticks go from -100 to 100 and whose triggers go from 0 to 100.
+priv fn pad(vendor: u16, extra_keys: [u16], axes: [u16]) -> Pad {
+    let keys = STANDARD_KEYS.to_vec()
+    for k in extra_keys { keys.push(k) }
+    let layout = layout_for(vendor, bits(keys, 96), bits(axes, 8)) ?? Layout { keys: [], axes: [] }
+    for i in 0..layout.axes.len() {
+        let role = layout.axes[i].role
+        layout.axes[i].min = if role == .LeftTrigger || role == .RightTrigger { 0 } else { -100 }
+        layout.axes[i].max = 100
+    }
+    Pad.new(7, "Test", vendor, 1, move layout)
+}
+
+priv fn xbox() -> Pad { pad(0x045E, [], [0, 1, 2, 3, 4, 5, 0x10, 0x11]) }
+
+priv fn event(kind: u16, code: u16, value: i32) -> Vec<u8> {
+    let out = [0u8 for _ in 0..24]
+    std.bytes.store_u16_le_slice(mut out, 16, kind)
+    std.bytes.store_u16_le_slice(mut out, 18, code)
+    std.bytes.store_u32_le_slice(mut out, 20, std.i32.cast_unsigned(value))
+    out
+}
+
+/// Sends events followed by a report, and returns what happened.
+priv fn send(mut p: Pad, list: [(u16, u16, i32)]) -> Vec<Event> {
+    let bytes: Vec<u8> = []
+    for e in list { bytes.push_bytes(event(e.0, e.1, e.2)) }
+    bytes.push_bytes(event(EV_SYN, SYN_REPORT, 0))
+    let events: Vec<Event> = []
+    let _ = p.feed(bytes, mut events)
+    p.settle(0.0)
+    events
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.001 }
+
+test "buttons are pressed and released once" {
+    let p = xbox()
+    assert send(mut p, [(EV_KEY, 0x130, 1), (EV_KEY, 0x130, 2)]) == [.Pressed { pad: 7, button: .South }]
+    assert p.is_down(.South) && !p.is_down(.East)
+    assert send(mut p, [(EV_KEY, 0x130, 0), (EV_KEY, 0x130, 0)]) == [.Released { pad: 7, button: .South }]
+    assert !p.is_down(.South)
+    assert send(mut p, [(EV_KEY, 0x001, 1), (EV_ABS, 0x3F, 1), (4, 4, 1)]).is_empty()
+}
+
+test "left and upper button by maker" {
+    for case in [(0x045Eu16, Button.West, Button.North), (0x054C, Button.North, Button.West), (0x057E, Button.North, Button.West)] {
+        let p = pad(case.0, [], [0, 1])
+        assert send(mut p, [(EV_KEY, 0x133, 1)]) == [.Pressed { pad: 7, button: case.1 }]
+        assert send(mut p, [(EV_KEY, 0x134, 1)]) == [.Pressed { pad: 7, button: case.2 }]
+    }
+}
+
+test "every button has its own code" {
+    let p = pad(0x045E, [0x138, 0x139, 0x220, 0x221, 0x222, 0x223], [0, 1])
+    for code in [0x130u16, 0x131, 0x133, 0x134, 0x136, 0x137, 0x138, 0x139, 0x13A, 0x13B, 0x13C, 0x13D, 0x13E, 0x220, 0x221, 0x222, 0x223] {
+        let _ = send(mut p, [(EV_KEY, code, 1)])
+    }
+    assert p.down == [.South, .East, .West, .North, .LeftShoulder, .RightShoulder, .LeftTrigger, .RightTrigger, .Select, .Start, .Guide, .LeftStick, .RightStick, .Up, .Down, .Left, .Right]
+}
+
+test "sticks and triggers of an Xbox controller" {
+    let p = xbox()
+    let events = send(mut p, [(EV_ABS, 0, 50), (EV_ABS, 1, -50), (EV_ABS, 3, -100), (EV_ABS, 4, 0), (EV_ABS, 2, 25), (EV_ABS, 5, 75)])
+    assert near(p.left.x, 0.5) && near(p.left.y, -0.5)
+    assert near(p.right.x, -1.0) && near(p.right.y, 0.0)
+    assert near(p.left_trigger, 0.25) && near(p.right_trigger, 0.75)
+    assert events == [.Pressed { pad: 7, button: .RightTrigger }]
+}
+
+test "Bluetooth controllers with the right stick on Z and RZ" {
+    let p = pad(0x045E, [], [0, 1, 2, 5, 9, 10])
+    let _ = send(mut p, [(EV_ABS, 2, 100), (EV_ABS, 5, 0), (EV_ABS, 9, 30), (EV_ABS, 10, 60)])
+    assert near(p.right.x, 1.0) && near(p.right.y, 0.0)
+    assert near(p.right_trigger, 0.3) && near(p.left_trigger, 0.6)
+}
+
+test "controllers with trigger buttons" {
+    let digital = pad(0x057E, [0x138, 0x139], [0, 1, 3, 4])
+    assert send(mut digital, [(EV_KEY, 0x138, 1)]) == [.Pressed { pad: 7, button: .LeftTrigger }]
+    assert near(digital.left_trigger, 1.0) && near(digital.right_trigger, 0.0)
+    // With both, the button reports the click and the axis how far.
+    let both = pad(0x054C, [0x138, 0x139], [0, 1, 2, 3, 4, 5])
+    assert send(mut both, [(EV_ABS, 5, 90)]).is_empty()
+    assert send(mut both, [(EV_KEY, 0x139, 1)]) == [.Pressed { pad: 7, button: .RightTrigger }]
+    assert near(both.right_trigger, 0.9)
+}
+
+test "the cross as an axis" {
+    let p = xbox()
+    assert send(mut p, [(EV_ABS, 0x10, -100), (EV_ABS, 0x11, 100)]) == [.Pressed { pad: 7, button: .Left }, .Pressed { pad: 7, button: .Down }]
+    assert send(mut p, [(EV_ABS, 0x10, 100)]) == [.Released { pad: 7, button: .Left }, .Pressed { pad: 7, button: .Right }]
+    assert send(mut p, [(EV_ABS, 0x10, 0), (EV_ABS, 0x11, 0)]).len() == 2
+    assert p.down.is_empty()
+}
+
+test "the middle of a stick" {
+    assert settled(Stick { x: 0.1, y: 0.1 }, 0.15) == CENTER
+    assert settled(CENTER, 0.0) == CENTER
+    let edge = settled(Stick { x: 0.16, y: 0.0 }, 0.15)
+    assert edge.x > 0.0 && edge.x < 0.02
+    assert near(settled(Stick { x: 0.0, y: -1.0 }, 0.15).y, -1.0)
+    let corner = settled(Stick { x: 1.0, y: 1.0 }, 0.15)
+    assert near(std.f32.hypot(corner.x, corner.y), 1.0) && near(corner.x, corner.y)
+    assert near(settled(Stick { x: 0.5, y: 0.0 }, 5.0).x, 0.0)
+}
+
+test "lost events are not used and reported" {
+    let p = xbox()
+    let events: Vec<Event> = []
+    let bytes: Vec<u8> = []
+    for e in [(EV_KEY, 0x130u16, 1i32), (EV_SYN, SYN_DROPPED, 0), (EV_KEY, 0x131, 1)] { bytes.push_bytes(event(e.0, e.1, e.2)) }
+    assert !p.feed(bytes, mut events)
+    // The report may come with the next read.
+    bytes.clear()
+    for e in [(EV_KEY, 0x133u16, 1i32), (EV_SYN, SYN_REPORT, 0), (EV_KEY, 0x134, 1)] { bytes.push_bytes(event(e.0, e.1, e.2)) }
+    assert p.feed(bytes, mut events)
+    assert p.down == [.South, .North]
+}
+
+test "unplugging releases everything" {
+    let p = xbox()
+    let _ = send(mut p, [(EV_KEY, 0x130, 1), (EV_KEY, 0x131, 1)])
+    let events: Vec<Event> = []
+    p.release_all(mut events)
+    assert events == [.Released { pad: 7, button: .South }, .Released { pad: 7, button: .East }]
+}
+
+test "keyboards and broken ranges" {
+    assert layout_for(1, bits([1, 2, 3], 96), bits([], 8)) is .None
+    let axis = Axis { code: 0, role: .LeftX, min: 0, max: 0 }
+    assert near(axis.fraction(5), 0.5)
+    let wide = Axis { code: 0, role: .LeftX, min: std.i32.MIN, max: std.i32.MAX }
+    assert near(wide.fraction(std.i32.MIN), 0.0) && near(wide.fraction(0), 0.5) && near(wide.fraction(std.i32.MAX), 1.0)
+}
+
+test "the numbers of the kernel requests" {
+    // Compared with the values that a C compiler gives for linux/input.h.
+    assert request_code(2, 0x02, 8) == 0x80084502
+    assert request_code(2, 0x06, 128) == 0x80804506
+    assert request_code(2, 0x18, 96) == 0x80604518
+    assert request_code(2, 0x40, 24) == 0x80184540
+    assert request_code(1, 0x80, 48) == 0x40304580
+}
+
+test "device names" {
+    assert event_number("event12") == .Some(12)
+    assert event_number("event") is .None && event_number("mouse0") is .None && event_number("eventx") is .None
+}

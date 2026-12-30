@@ -1,0 +1,69 @@
+#!/bin/busybox sh
+# Runs inside the virtual machine as its first and only program.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+for module in uinput evdev; do [ ! -e /lib/m/$module.ko ] || insmod /lib/m/$module.ko; done
+
+mkfifo /tmp/commands
+fake-pads < /tmp/commands > /tmp/pads.log 2>&1 &
+exec 3> /tmp/commands
+do_() { echo "$@" >&3; sleep 0.4; }
+
+echo; echo "=== start"
+echo "--- nothing plugged in"
+gamepad list 2>&1; echo "exit $?"
+
+echo "--- already plugged in"
+do_ create 0 xbox
+do_ create 1 keyboard
+do_ key 0 304 1
+do_ abs 0 0 32767
+gamepad list 2>&1; echo "exit $?"
+gamepad watch >> /tmp/watch.log 2>&1 &
+watcher=$!
+sleep 1
+
+do_ key 0 304 0
+do_ abs 0 0 0
+do_ abs 0 1 -32768
+do_ abs 0 2 255
+do_ abs 0 16 -1
+echo "marker: sony" >> /tmp/watch.log
+do_ create 2 sony
+sleep 2
+do_ key 2 307 1
+do_ abs 2 0 255
+do_ abs 2 0 130
+echo "marker: lost events" >> /tmp/watch.log
+kill -STOP $watcher
+do_ flood 0
+kill -CONT $watcher
+sleep 1
+echo "marker: unplug" >> /tmp/watch.log
+do_ destroy 0
+do_ destroy 2
+do_ create 3 xbox
+sleep 2
+kill $watcher
+cat /tmp/watch.log
+
+echo "--- a user who may read only one device"
+echo "nobody:x:65534:65534::/:/bin/sh" > /etc/passwd
+chmod 600 /dev/input/event*
+su nobody -c "gamepad list" 2>&1; echo "exit $?"
+chmod 644 "/dev/input/event$(gamepad list | cut -d' ' -f1)"
+su nobody -c "gamepad list" 2>&1; echo "exit $?"
+
+echo "--- vibration"
+number=$(gamepad list | cut -d' ' -f1)
+echo "rumble 3" >&3
+gamepad rumble "$number" --ms 250 --strong 50 2>&1; echo "exit $?"
+gamepad rumble 99 2>&1; echo "exit $?"
+do_ create 4 sony
+number=$(gamepad list | grep sony | cut -d' ' -f1)
+gamepad rumble "$number" 2>&1; echo "exit $?"
+cat /tmp/pads.log
+echo "=== end"
+poweroff -f

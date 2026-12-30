@@ -1,0 +1,107 @@
+/// Which kernel code is which button, stick or trigger. The kernel describes the intention in
+/// https://docs.kernel.org/input/gamepad.html, but its drivers differ from it. All those
+/// differences are handled here.
+namespace gamepad
+
+@derive(Copy, Eq, Show)
+enum Role { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger, CrossX, CrossY }
+
+@derive(Copy)
+struct Axis {
+    code: u16
+    role: Role
+    min: i32
+    max: i32
+}
+
+/// From 0 to 1.
+fn Axis.fraction(a: Axis, value: i32) -> f32 {
+    if a.max <= a.min { return 0.5 }
+    let range = (a.max.to_i64() - a.min.to_i64()).to_f64()
+    std.f32.clamp(((value.to_i64() - a.min.to_i64()).to_f64() / range).to_f32(), 0.0, 1.0)
+}
+
+struct Layout {
+    keys: Vec<(u16, Button)>
+    axes: Vec<Axis>
+}
+
+fn Layout.button(l: Layout, code: u16) -> Option<Button> {
+    for k in l.keys { if k.0 == code { return .Some(k.1) } }
+    .None
+}
+
+fn Layout.axis(l: Layout, code: u16) -> Option<Axis> {
+    for a in l.axes { if a.code == code { return .Some(a) } }
+    .None
+}
+
+fn Layout.has(l: Layout, role: Role) -> bool {
+    for a in l.axes { if a.role == role { return true } }
+    false
+}
+
+fn Layout.has_button(l: Layout, button: Button) -> bool {
+    for k in l.keys { if k.1 == button { return true } }
+    false
+}
+
+priv const SONY: u16 = 0x054C
+priv const NINTENDO: u16 = 0x057E
+
+/// `keys` and `axes` are the kernel's bit lists of what the device has. Nothing for devices that
+/// are not controllers. The ranges of the axes are filled in later.
+priv fn layout_for(vendor: u16, keys: [u8], axes: [u8]) -> Option<Layout> {
+    if !has_bit(keys, BTN_SOUTH) { return .None }
+    // By the kernel's rules 0x133 is the upper button. Xbox drivers and most others mean `X`, which
+    // is on the left. These two makers follow the rules.
+    let by_rules = vendor == SONY || vendor == NINTENDO
+    let all: Vec<(u16, Button)> = [
+        (BTN_SOUTH, .South),
+        (0x131, .East),
+        (0x133, if by_rules { .North } else { .West }),
+        (0x134, if by_rules { .West } else { .North }),
+        (0x136, .LeftShoulder),
+        (0x137, .RightShoulder),
+        (0x138, .LeftTrigger),
+        (0x139, .RightTrigger),
+        (0x13A, .Select),
+        (0x13B, .Start),
+        (0x13C, .Guide),
+        (0x13D, .LeftStick),
+        (0x13E, .RightStick),
+        (0x220, .Up),
+        (0x221, .Down),
+        (0x222, .Left),
+        (0x223, .Right),
+        // Wireless Xbox 360 controllers.
+        (0x2C0, .Left),
+        (0x2C1, .Right),
+        (0x2C2, .Up),
+        (0x2C3, .Down),
+    ]
+    let roles: Vec<(u16, Role)> = [(ABS_X, .LeftX), (ABS_Y, .LeftY), (ABS_HAT0X, .CrossX), (ABS_HAT0Y, .CrossY)]
+    // Z and RZ are the triggers, or the right stick when there is no other one.
+    let has_r = has_bit(axes, ABS_RX) && has_bit(axes, ABS_RY)
+    roles.push((if has_r { ABS_RX } else { ABS_Z }, .RightX))
+    roles.push((if has_r { ABS_RY } else { ABS_RZ }, .RightY))
+    if has_bit(axes, ABS_HAT2X) && has_bit(axes, ABS_HAT2Y) {
+        roles.push((ABS_HAT2Y, .LeftTrigger))
+        roles.push((ABS_HAT2X, .RightTrigger))
+    } else if has_bit(axes, ABS_GAS) && has_bit(axes, ABS_BRAKE) {
+        roles.push((ABS_BRAKE, .LeftTrigger))
+        roles.push((ABS_GAS, .RightTrigger))
+    } else if has_r {
+        roles.push((ABS_Z, .LeftTrigger))
+        roles.push((ABS_RZ, .RightTrigger))
+    }
+    .Some(Layout {
+        keys: [k for k in all if has_bit(keys, k.0)],
+        axes: [Axis { code: r.0, role: r.1, min: 0, max: 0 } for r in roles if has_bit(axes, r.0)],
+    })
+}
+
+priv fn has_bit(bits: [u8], n: u16) -> bool {
+    let at = (n / 8).to_u64()
+    at < bits.len() && (bits[at] >> (n % 8).to_u8()) & 1 == 1
+}
