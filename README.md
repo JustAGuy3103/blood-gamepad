@@ -13,7 +13,7 @@ triggers and vibration, without any C library.
 ## Library
 
 ```sh
-blood pkg add github:JustAGuy3103/blood-gamepad --name gamepad --tag v0.1.0 --path lib --caps fs,clock --allow-ffi
+blood pkg add github:JustAGuy3103/blood-gamepad --name gamepad --tag v0.1.0 --path lib --caps Clock,Fs --allow-ffi
 ```
 
 ```blood
