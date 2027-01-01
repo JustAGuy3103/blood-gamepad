@@ -80,6 +80,7 @@ build/gamepad rumble 5 --ms 300
 | Dead zone and when a trigger counts as pressed | `settled` and `Pad.axis` in `lib/pad.blood` |
 | Finding, reading, vibration | `lib/gamepads.blood` |
 | Kernel numbers and system calls | `lib/kernel.blood` |
+| A new version | `version` in both `package.blood` files and in `cli/main.blood`, `--tag` in this file, and an entry in `CHANGELOG.md` |
 | Blood version | `toolchain` in `workspace.blood` |
 
 ## Tests
@@ -92,6 +93,10 @@ scripts/test-vm.sh
 The second command starts a small virtual machine with QEMU, plugs simulated controllers in and out
 and compares what the program reports. It runs in about half a minute, needs no root rights and does not touch
 the devices of your computer.
+
+## Changes
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version and what does not work.
 
 ## License
 
